@@ -5,3 +5,4 @@
 - `astra-heroes/` 아스트라 히어로즈
 - `jungle-fusion/` 정글 퓨전 어드벤처
 - `sigor-dog/` 시고르자브종 키우기
+- `exorcist-log/` 아스트라: 어둠의 불꽃
