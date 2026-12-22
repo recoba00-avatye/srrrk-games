@@ -1,0 +1,398 @@
+<!DOCTYPE html>
+<html lang="ko">
+	<head>
+<meta charset="utf-8">
+<meta name="robots" content="noindex">
+<link rel="canonical" href="https://srrrk.com/game/astra-heroes/">
+<meta name="theme-color" content="#0f121a">
+<style>
+/* web_pwa.py: 화면 전체를 채우고(노치 영역 포함) 회전해도 아래에 빈 공간이 남지 않게 */
+html, body { position: fixed; inset: 0; width: 100%; height: 100%; margin: 0; overflow: hidden; background: #0f121a; }
+#canvas { position: fixed; left: 0; top: 0; }
+#astra-rot { position: fixed; inset: 0; z-index: 50; display: none; align-items: center; justify-content: center; flex-direction: column;
+  gap: 14px; background: #0f121a; color: #e8e2d0; font: 600 15px/1.4 -apple-system, "Apple SD Gothic Neo", sans-serif; opacity: 1; transition: opacity .18s; }
+#astra-rot.on { display: flex; }
+#astra-rot.fade { opacity: 0; }
+#astra-rot i { width: 30px; height: 30px; border: 3px solid #4a4436; border-top-color: #ffc94a; border-radius: 50%; animation: astra-spin .8s linear infinite; }
+@keyframes astra-spin { to { transform: rotate(360deg); } }
+#astra-safe { position: fixed; left: 0; top: 0; width: 0; height: 0; visibility: hidden; pointer-events: none;
+  padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left); }
+</style>
+<script>
+// web_pwa.py: 발열 줄이기 - 고해상도 화면에서 게임 그림 배율을 낮춘다(기본 3배, 저발열 모드 2배, 휴대폰은 처음부터 저발열)
+(function () {
+  try {
+    let lh = localStorage.getItem('astra_lowheat');
+    if (lh === null) lh = /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent) ? '1' : '0';
+    const cap = lh === '1' ? 2 : 3;
+    const d = Object.getOwnPropertyDescriptor(window, 'devicePixelRatio') || Object.getOwnPropertyDescriptor(Window.prototype, 'devicePixelRatio');
+    if (d && d.get) Object.defineProperty(window, 'devicePixelRatio', { configurable: true, get: function () { return Math.min(d.get.call(window) || 1, cap); } });
+  } catch (e) {}
+})();
+// web_pwa.py: 프레임 제한은 여기서 한다. 엔진의 max_fps는 웹에서 남는 시간을 바쁜 대기(performance.now 반복)로
+// 채워 CPU를 100% 쓰게 만들어 발열의 주원인이었다. 화면 갱신 신호(rAF)를 건너뛰면 CPU가 쉰다.
+window.astraFps = 24;
+(function () {
+  const raf = window.requestAnimationFrame.bind(window);
+  let next = 0;
+  let pending = null;   // 엔진이 기다리는 다음 프레임(한 번만 실행되게 감쌈)
+  window.requestAnimationFrame = function (cb) {
+    let done = false;
+    const run = function (t) { if (done) return; done = true; if (pending === run) pending = null; cb(t); };
+    pending = run;
+    return raf(function loop(t) {
+      if (done) return;
+      const iv = 1000 / Math.max(1, window.astraFps || 60);
+      if (t < next - 2) { raf(loop); return; }
+      next = (t - next > iv) ? t + iv : next + iv;
+      run(t);
+    });
+  };
+  // 저장 직후 엔진은 "다음 프레임"에 브라우저 저장소(IndexedDB)로 옮겨 쓴다. 화면이 가려지면 다음 프레임이
+  // 오지 않으므로 직접 한두 프레임 돌려 준다(튕기거나 앱이 정리돼도 방금 저장이 남게).
+  window.astraKick = 0;
+  window.astraFlushFS = function () {
+    window.astraKick = 2;
+    if (document.hidden) kick();
+  };
+  function kick() {
+    if (window.astraKick <= 0) return;
+    window.astraKick--;
+    setTimeout(function () {
+      if (pending) pending(performance.now());
+      if (document.hidden && window.astraKick > 0) kick();
+    }, 0);
+  }
+  function hideSave() {
+    try { if (window.astraSaveNow) window.astraSaveNow(); } catch (e) {}
+    window.astraKick = Math.max(window.astraKick, 2);
+    kick();
+  }
+  document.addEventListener('visibilitychange', function () { if (document.hidden) hideSave(); });
+  window.addEventListener('pagehide', hideSave);
+})();
+// web_pwa.py: 가로·세로 전환 중에는 게임이 다시 배치하느라 잠깐 버벅인다 → 전환 화면을 덮었다가 준비되면 걷는다
+(function () {
+  let land = window.innerWidth > window.innerHeight;
+  let el = null, hideT = 0, maxT = 0;
+  function ensure() {
+    if (el) return el;
+    el = document.createElement('div');
+    el.id = 'astra-rot';
+    el.innerHTML = '<i></i><span>' + (/^ko/i.test(navigator.language || '') ? '화면 전환 중…' : 'Rotating…') + '</span>';
+    document.body.appendChild(el);
+    return el;
+  }
+  function hide() {
+    if (!el) return;
+    el.classList.add('fade');
+    setTimeout(function () { el.classList.remove('on'); el.classList.remove('fade'); }, 200);
+  }
+  function onResize() {
+    const now = window.innerWidth > window.innerHeight;
+    if (now === land && !(el && el.classList.contains('on'))) return;
+    if (now !== land) {
+      land = now;
+      const e = ensure();
+      e.classList.remove('fade');
+      e.classList.add('on');
+      clearTimeout(maxT);
+      maxT = setTimeout(hide, 2500);  // 무슨 일이 있어도 2.5초 뒤엔 걷는다
+    }
+    // 크기 변경이 멈추고 게임이 몇 프레임 그린 뒤 걷기
+    clearTimeout(hideT);
+    hideT = setTimeout(function () {
+      requestAnimationFrame(function () { requestAnimationFrame(function () { setTimeout(hide, 250); }); });
+    }, 450);
+  }
+  window.addEventListener('resize', onResize);
+  window.addEventListener('orientationchange', onResize);
+})();
+window.astraSetLowHeat = function (on) {
+  try { localStorage.setItem('astra_lowheat', on ? '1' : '0'); } catch (e) {}
+};
+// 홈 화면 앱(PWA) 판별. 창 높이는 브라우저가 알려 주는 값(실제로 보이는 영역)을 그대로 쓴다.
+// (iOS 홈 화면 앱은 보이는 영역이 화면보다 짧게 잡히는 경우가 있는데, 그보다 크게 그리면 아래가 잘린다)
+(function () {
+  try {
+    const mm = function (q) { return window.matchMedia && window.matchMedia(q).matches; };
+    window.astraStandalone = mm('(display-mode: standalone)') || mm('(display-mode: fullscreen)') || window.navigator.standalone === true;
+    window.astraIOS = /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+  } catch (e) { window.astraSizeErr = String(e); }
+})();
+// web_pwa.py: 세이프 에어리어(노치·홈 막대) 크기를 게임에 알려 준다 → "왼,위,오른,아래,창 너비,창 높이"(CSS px)
+window.astraSafe = function () {
+  let el = document.getElementById('astra-safe');
+  if (!el) { el = document.createElement('div'); el.id = 'astra-safe'; document.body.appendChild(el); }
+  const cs = getComputedStyle(el);
+  const v = (k) => parseFloat(cs[k]) || 0;
+  let b = v('paddingBottom');
+  // iOS 홈 화면 앱에서 보이는 영역이 홈 막대 위에서 끝나면(화면 긴 변보다 짧으면) 아래 여백은 이미 빠져 있다
+  if (window.astraStandalone && window.astraIOS && screen && screen.height) {
+    const w = window.innerWidth, h = window.innerHeight;
+    const long = (h >= w) ? Math.max(screen.width, screen.height) : Math.min(screen.width, screen.height);
+    const gap = long - h;
+    if (gap > 4) b = Math.max(0, b - gap);
+  }
+  return [v('paddingLeft'), v('paddingTop'), v('paddingRight'), b, window.innerWidth, window.innerHeight].join(',');
+};
+// 회전 직후 브라우저가 창 크기를 늦게 알려 주는 기기(iOS 홈 화면 앱 등)가 있어, 몇 번 나눠 다시 크기를 맞춘다
+(function () {
+  const kick = function () {
+    window.scrollTo(0, 0);
+    [60, 250, 600, 1200].forEach(function (ms) { setTimeout(function () { window.dispatchEvent(new Event('resize')); }, ms); });
+  };
+  window.addEventListener('orientationchange', kick);
+  // 주소창이 접히거나 펴져 보이는 높이가 바뀌면 캔버스도 다시 맞춘다(아래가 비지 않게)
+  let vvT = 0;
+  if (window.visualViewport) window.visualViewport.addEventListener('resize', function () {
+    window.scrollTo(0, 0);
+    clearTimeout(vvT);
+    vvT = setTimeout(function () { window.dispatchEvent(new Event('resize')); }, 120);
+  });
+  if (screen.orientation && screen.orientation.addEventListener) screen.orientation.addEventListener('change', kick);
+})();
+</script>
+
+<script>
+// web_split.py: 나뉜 wasm 조각을 받아 하나의 응답으로 이어 붙인다.
+(function () {
+  const PARTS = {"index.wasm": ["index.part1.wasm", "index.part2.wasm", "index.part3.wasm"]};
+  const INLINE = {};
+  const origFetch = window.fetch.bind(window);
+  window.fetch = async function (input, init) {
+    const url = typeof input === 'string' ? input : (input && input.url) || '';
+    const name = url.split('?')[0].split('/').pop();
+    if (INLINE[name]) {
+      const bin = Uint8Array.from(atob(INLINE[name]), (c) => c.charCodeAt(0));
+      return new Response(bin, { status: 200, headers: { 'Content-Type': 'application/octet-stream', 'Content-Length': String(bin.length) } });
+    }
+    if (!PARTS[name]) return origFetch(input, init);
+    const bufs = await Promise.all(PARTS[name].map(async (p) => {
+      const r = await origFetch(p, init);
+      if (!r.ok) throw new Error('load failed: ' + p + ' ' + r.status);
+      return r.arrayBuffer();
+    }));
+    const blob = new Blob(bufs, { type: 'application/wasm' });
+    return new Response(blob, { status: 200, headers: { 'Content-Type': 'application/wasm', 'Content-Length': String(blob.size) } });
+  };
+})();
+</script>
+
+		<meta charset="utf-8">
+		<meta name="viewport" content="width=device-width, user-scalable=no, initial-scale=1.0, viewport-fit=cover">
+		<title>아스트라 히어로즈: 어둠의 불꽃</title>
+		<style>
+html, body, #canvas {
+	margin: 0;
+	padding: 0;
+	border: 0;
+}
+
+body {
+	color: white;
+	background-color: black;
+	overflow: hidden;
+	touch-action: none;
+}
+
+#canvas {
+	display: block;
+}
+
+#canvas:focus {
+	outline: none;
+}
+
+#status, #status-splash, #status-progress {
+	position: absolute;
+	left: 0;
+	right: 0;
+}
+
+#status, #status-splash {
+	top: 0;
+	bottom: 0;
+}
+
+#status {
+	background-color: #0d0a14;
+	display: flex;
+	flex-direction: column;
+	justify-content: center;
+	align-items: center;
+	visibility: hidden;
+}
+
+#status-splash {
+	max-height: 100%;
+	max-width: 100%;
+	margin: auto;
+}
+
+#status-splash.show-image--false {
+	display: none;
+}
+
+#status-splash.fullsize--true {
+	height: 100%;
+	width: 100%;
+	object-fit: contain;
+}
+
+#status-splash.use-filter--false {
+	image-rendering: pixelated;
+}
+
+#status-progress, #status-notice {
+	display: none;
+}
+
+#status-progress {
+	bottom: 10%;
+	width: 50%;
+	margin: 0 auto;
+}
+
+#status-notice {
+	background-color: #5b3943;
+	border-radius: 0.5rem;
+	border: 1px solid #9b3943;
+	color: #e0e0e0;
+	font-family: 'Noto Sans', 'Droid Sans', Arial, sans-serif;
+	line-height: 1.3;
+	margin: 0 2rem;
+	overflow: hidden;
+	padding: 1rem;
+	text-align: center;
+	z-index: 1;
+}
+		</style>
+		<link id="-gd-engine-icon" rel="icon" type="image/png" href="index.icon.png" />
+<link rel="apple-touch-icon" href="index.apple-touch-icon.png"/>
+
+	</head>
+	<body>
+		<canvas id="canvas">
+			Your browser does not support the canvas tag.
+		</canvas>
+
+		<noscript>
+			Your browser does not support JavaScript.
+		</noscript>
+
+		<div id="status">
+			<img id="status-splash" class="show-image--true fullsize--true use-filter--true" src="index.png" alt="">
+			<progress id="status-progress"></progress>
+			<div id="status-notice"></div>
+		</div>
+
+		<script src="index.js"></script>
+		<script>
+const GODOT_CONFIG = {"args":[],"canvasResizePolicy":2,"ensureCrossOriginIsolationHeaders":true,"executable":"index","experimentalVK":false,"fileSizes":{"index.pck":11520288,"index.wasm":43699190},"focusCanvas":true,"gdextensionLibs":[]};
+const GODOT_THREADS_ENABLED = false;
+const engine = new Engine(GODOT_CONFIG);
+
+(function () {
+	const statusOverlay = document.getElementById('status');
+	const statusProgress = document.getElementById('status-progress');
+	const statusNotice = document.getElementById('status-notice');
+
+	let initializing = true;
+	let statusMode = '';
+
+	function setStatusMode(mode) {
+		if (statusMode === mode || !initializing) {
+			return;
+		}
+		if (mode === 'hidden') {
+			statusOverlay.remove();
+			initializing = false;
+			return;
+		}
+		statusOverlay.style.visibility = 'visible';
+		statusProgress.style.display = mode === 'progress' ? 'block' : 'none';
+		statusNotice.style.display = mode === 'notice' ? 'block' : 'none';
+		statusMode = mode;
+	}
+
+	function setStatusNotice(text) {
+		while (statusNotice.lastChild) {
+			statusNotice.removeChild(statusNotice.lastChild);
+		}
+		const lines = text.split('\n');
+		lines.forEach((line) => {
+			statusNotice.appendChild(document.createTextNode(line));
+			statusNotice.appendChild(document.createElement('br'));
+		});
+	}
+
+	function displayFailureNotice(err) {
+		console.error(err);
+		if (err instanceof Error) {
+			setStatusNotice(err.message);
+		} else if (typeof err === 'string') {
+			setStatusNotice(err);
+		} else {
+			setStatusNotice('An unknown error occurred.');
+		}
+		setStatusMode('notice');
+		initializing = false;
+	}
+
+	const missing = Engine.getMissingFeatures({
+		threads: GODOT_THREADS_ENABLED,
+	});
+
+	if (missing.length !== 0) {
+		if (GODOT_CONFIG['serviceWorker'] && GODOT_CONFIG['ensureCrossOriginIsolationHeaders'] && 'serviceWorker' in navigator) {
+			let serviceWorkerRegistrationPromise;
+			try {
+				serviceWorkerRegistrationPromise = navigator.serviceWorker.getRegistration();
+			} catch (err) {
+				serviceWorkerRegistrationPromise = Promise.reject(new Error('Service worker registration failed.'));
+			}
+			// There's a chance that installing the service worker would fix the issue
+			Promise.race([
+				serviceWorkerRegistrationPromise.then((registration) => {
+					if (registration != null) {
+						return Promise.reject(new Error('Service worker already exists.'));
+					}
+					return registration;
+				}).then(() => engine.installServiceWorker()),
+				// For some reason, `getRegistration()` can stall
+				new Promise((resolve) => {
+					setTimeout(() => resolve(), 2000);
+				}),
+			]).then(() => {
+				// Reload if there was no error.
+				window.location.reload();
+			}).catch((err) => {
+				console.error('Error while registering service worker:', err);
+			});
+		} else {
+			// Display the message as usual
+			const missingMsg = 'Error\nThe following features required to run Godot projects on the Web are missing:\n';
+			displayFailureNotice(missingMsg + missing.join('\n'));
+		}
+	} else {
+		setStatusMode('progress');
+		engine.startGame({
+			'onProgress': function (current, total) {
+				if (current > 0 && total > 0) {
+					statusProgress.value = current;
+					statusProgress.max = total;
+				} else {
+					statusProgress.removeAttribute('value');
+					statusProgress.removeAttribute('max');
+				}
+			},
+		}).then(() => {
+			setStatusMode('hidden');
+		}, displayFailureNotice);
+	}
+}());
+		</script>
+	</body>
+</html>
+
