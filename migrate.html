@@ -1,0 +1,39 @@
+<!doctype html><html lang="ko"><meta charset="utf-8"><meta name="robots" content="noindex"><meta name="referrer" content="no-referrer"><title>게임 기록 옮기기</title>
+<p style="font:16px sans-serif;text-align:center;margin-top:40vh">기록을 옮기는 중이에요</p>
+<script>
+// 옛 주소(github.io)에 저장된 게임 기록을 읽어 srrrk.com으로만 보낸다. 지우거나 고치지 않는다.
+// 짝: srrrk 저장소의 public/game/play/import.js. 숨은 iframe이면 메시지로, 직접 열리면 주소 뒤(#)에 붙여 돌려보낸다.
+(async () => {
+  const TO = 'https://srrrk.com', q = new URLSearchParams(location.search), g = q.get('g'), nonce = q.get('n');
+  const LS = { sanctuary: /^ashen-/, 'sigor-dog': /^sigor-/, capytang: /^(capy-tang:v1|penguin-escape:v1)$/, 'exorcist-log': /^srrrk_exorcist_/, 'astra-heroes': /^astra_/, 'jungle-fusion': null };
+  const DIR = { 'astra-heroes': /^\/userfs\/godot\/app_userdata\/[^/]*astra/i, 'jungle-fusion': /^\/userfs\/godot\/app_userdata\/[^/]*jungle/i };
+  if (!Object.hasOwn(LS, g || '') || !/^[0-9a-f]{32}$/.test(nonce || '')) return;
+  const out = { g, nonce, ls: {}, files: [] };
+  try { if (LS[g]) for (const k of Object.keys(localStorage)) if (LS[g].test(k)) out.ls[k] = localStorage.getItem(k); } catch (e) {}
+  try {
+    if (DIR[g]) await new Promise((ok) => {
+      const r = indexedDB.open('/userfs');
+      r.onupgradeneeded = () => r.transaction.abort(); // 기록이 없으면 새로 만들지 않는다
+      r.onerror = r.onblocked = () => ok();
+      r.onsuccess = () => {
+        const db = r.result, end = () => { db.close(); ok(); };
+        if (!db.objectStoreNames.contains('FILE_DATA')) return end();
+        const c = db.transaction('FILE_DATA').objectStore('FILE_DATA').openCursor();
+        c.onerror = end;
+        c.onsuccess = () => {
+          const x = c.result; if (!x) return end();
+          const k = String(x.key), v = x.value;
+          if ((DIR[g].test(k) && !/\/(logs|shader_cache|vulkan)(\/|$)/.test(k)) || k === '/userfs/godot' || k === '/userfs/godot/app_userdata') {
+            const f = { k, t: +v.timestamp, m: v.mode };
+            if (v.contents) { const b = new Uint8Array(v.contents.buffer || v.contents, v.contents.byteOffset || 0, v.contents.byteLength); let s = ''; for (let i = 0; i < b.length; i += 8192) s += String.fromCharCode.apply(null, b.subarray(i, i + 8192)); f.b = btoa(s); }
+            out.files.push(f);
+          }
+          x.continue();
+        };
+      };
+    });
+  } catch (e) {}
+  if (parent !== window) parent.postMessage(out, TO);
+  else location.replace(TO + '/game/play/?g=' + g + '#' + encodeURIComponent(JSON.stringify(out)));
+})();
+</script></html>
